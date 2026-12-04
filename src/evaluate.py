@@ -1,4 +1,4 @@
-"""Honest evaluation: walk forward through a season, refitting before each matchweek,
+"""Evaluation: walk forward through a season, refitting before each matchweek,
 and compare the model with simple baselines and with the bookmakers."""
 from __future__ import annotations
 
@@ -150,3 +150,78 @@ def compare_totals(bt: pd.DataFrame, train_matches: pd.DataFrame | None = None) 
     table.index.names = ["market", "predictor"]
     table["n_matches"] = table["n_matches"].astype(int)
     return table.round(4)
+
+
+# ------------------------------------------------------------------ results tracker
+def walk_forward(matches: pd.DataFrame, start, end=None, xi: float = DEFAULT_XI,
+                 shrinkage: float = DEFAULT_SHRINKAGE) -> pd.DataFrame:
+    """Recreate the model's pre-match prediction for every match played between start and end.
+
+    For each matchday, the model is refit using ONLY matches played before that day, so each
+    prediction uses exactly the information that was available before kickoff. Nothing needs
+    to be stored: the same data and settings always reproduce the same predictions.
+    """
+    start = pd.Timestamp(start)
+    end = pd.Timestamp(end) if end is not None else matches["Date"].max()
+    played = matches[(matches["Date"] >= start) & (matches["Date"] <= end)]
+    rows = []
+    for day, games in played.groupby("Date"):
+        model = fit_poisson(matches, as_of=day, xi=xi, shrinkage=shrinkage)
+        for _, g in games.iterrows():
+            if g["HomeTeam"] not in model.teams or g["AwayTeam"] not in model.teams:
+                continue  # team with no earlier data (e.g. first game after promotion)
+            pred = model.predict_match(g["HomeTeam"], g["AwayTeam"])
+            pred.update({"Date": day, "FTHG": int(g["FTHG"]), "FTAG": int(g["FTAG"]), "FTR": g["FTR"]})
+            for col in ("B365H", "B365D", "B365A"):
+                if col in g.index:
+                    pred[col] = g[col]
+            rows.append(pred)
+    return add_outcomes(pd.DataFrame(rows)) if rows else pd.DataFrame()
+
+
+def add_outcomes(df: pd.DataFrame) -> pd.DataFrame:
+    """Add actual results and right/wrong flags to a table of predictions."""
+    df = df.copy()
+    total = df["FTHG"] + df["FTAG"]
+    df["actual_score"] = df["FTHG"].astype(str) + "-" + df["FTAG"].astype(str)
+    df["result_correct"] = df["predicted_result"] == df["FTR"]
+    df["score_correct"] = df["predicted_score"] == df["actual_score"]
+    df["over_2_5_correct"] = (df["p_over_2_5"] > 0.5) == (total > 2.5)
+    df["btts_correct"] = (df["p_btts"] > 0.5) == ((df["FTHG"] > 0) & (df["FTAG"] > 0))
+    p_actual = np.select([df["FTR"] == "H", df["FTR"] == "D"], [df["p_home"], df["p_draw"]], df["p_away"])
+    df["log_loss"] = -np.log(np.clip(p_actual, 1e-12, 1))
+    if {"B365H", "B365D", "B365A"}.issubset(df.columns):
+        odds = df[["B365H", "B365D", "B365A"]].astype(float)
+        inv = 1 / odds
+        probs = inv.div(inv.sum(axis=1), axis=0)
+        has = probs.notna().all(axis=1)
+        fav = pd.Series(np.array(["H", "D", "A"])[np.nan_to_num(probs.to_numpy(), nan=-1).argmax(axis=1)], index=df.index)
+        df["bookie_result_correct"] = np.where(has, fav == df["FTR"], np.nan)
+        bp = np.select([df["FTR"] == "H", df["FTR"] == "D"], [probs["B365H"], probs["B365D"]], probs["B365A"])
+        df["bookie_log_loss"] = np.where(has, -np.log(np.clip(bp, 1e-12, 1)), np.nan)
+    return df
+
+
+def summarize(df: pd.DataFrame) -> dict:
+    """Headline numbers for a set of tracked predictions."""
+    n = len(df)
+    out = {
+        "matches": n,
+        "result_correct": int(df["result_correct"].sum()),
+        # If the probabilities are honest, this is how many results we should expect to get right
+        "expected_result_correct": float(df[["p_home", "p_draw", "p_away"]].max(axis=1).sum()),
+        "score_correct": int(df["score_correct"].sum()),
+        "over_2_5_correct": int(df["over_2_5_correct"].sum()),
+        "btts_correct": int(df["btts_correct"].sum()),
+        "log_loss": float(df["log_loss"].mean()),
+    }
+    if "bookie_result_correct" in df.columns:
+        has = df["bookie_result_correct"].notna()
+        out.update({
+            "bookie_matches": int(has.sum()),
+            "bookie_result_correct": int(df.loc[has, "bookie_result_correct"].astype(bool).sum()),
+            "model_result_correct_same": int(df.loc[has, "result_correct"].sum()),
+            "bookie_log_loss": float(df.loc[has, "bookie_log_loss"].mean()),
+            "model_log_loss_same": float(df.loc[has, "log_loss"].mean()),
+        })
+    return out
