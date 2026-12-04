@@ -101,6 +101,20 @@ class PoissonModel:
             "most_likely_score": f"{i}-{j}",
             "p_most_likely_score": float(m[i, j]),
         }
+        # Predicted result = the outcome with the highest probability.
+        # Predicted score = the most likely scoreline WITHIN that outcome. This avoids showing
+        # "1-1" for a match where one team is clearly favoured: 1-1 is often the single most
+        # likely exact score, but a team's win chance is spread over many scorelines (1-0, 2-1, ...).
+        result = max((("H", out["p_home"]), ("D", out["p_draw"]), ("A", out["p_away"])), key=lambda kv: kv[1])[0]
+        hg, ag = np.indices(m.shape)
+        region = {"H": hg > ag, "D": hg == ag, "A": hg < ag}[result]
+        masked = np.where(region, m, -1.0)
+        pi, pj = np.unravel_index(masked.argmax(), m.shape)
+        out.update({
+            "predicted_result": result,
+            "predicted_score": f"{pi}-{pj}",
+            "p_predicted_score": float(m[pi, pj]),
+        })
         out.update(markets_from_matrix(m))
         return out
 
